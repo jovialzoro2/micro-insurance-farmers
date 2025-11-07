@@ -26,3 +26,8 @@ callee_filter = false
 [repl.remote_data]
 enabled = false
 api_url = 'https://api.hiro.so'
+
+[contracts.farmer-kyc-v3]
+path = "contracts/farmer-kyc-v3.clar"
+clarity_version = 3
+epoch = 3.1

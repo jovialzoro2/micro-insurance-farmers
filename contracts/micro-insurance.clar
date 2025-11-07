@@ -12,9 +12,12 @@
 (define-constant ERR-CLAIM-EXISTS (err u106))
 (define-constant ERR-INVALID-CLAIM (err u107))
 (define-constant ERR-UNAUTHORIZED (err u108))
+(define-constant ERR-TOO-EARLY-RENEWAL (err u109))
+(define-constant ERR-POLICY-NOT-RENEWABLE (err u110))
 (define-constant MIN-COVERAGE-AMOUNT u1000000) ;; 1 STX minimum
 (define-constant MAX-COVERAGE-AMOUNT u100000000000) ;; 100,000 STX maximum
 (define-constant POLICY-DURATION u52560) ;; ~1 year in blocks
+(define-constant RENEWAL-WINDOW u5256) ;; Can renew 10% before expiry (~36 days)
 
 ;; Data Variables
 (define-data-var next-policy-id uint u1)
@@ -22,6 +25,7 @@
 (define-data-var total-pool-funds uint u0)
 (define-data-var total-policies-issued uint u0)
 (define-data-var total-claims-paid uint u0)
+(define-data-var total-renewals uint u0)
 
 ;; Data Maps
 (define-map policies
@@ -63,6 +67,15 @@
     amount: uint,
     payment-block: uint,
     farmer: principal
+  }
+)
+
+(define-map policy-renewals
+  { policy-id: uint }
+  {
+    renewal-count: uint,
+    last-renewal-block: uint,
+    original-start-block: uint
   }
 )
 
@@ -231,6 +244,52 @@
   )
 )
 
+(define-public (renew-policy (policy-id uint))
+  (let
+    (
+      (policy (unwrap! (map-get? policies { policy-id: policy-id }) ERR-NOT-FOUND))
+      (current-block stacks-block-height)
+      (policy-end (get end-block policy))
+      (renewal-start (- policy-end RENEWAL-WINDOW))
+      (premium-rate u10)
+      (renewal-premium (/ (* (get coverage-amount policy) premium-rate) u100))
+      (new-end-block (+ policy-end POLICY-DURATION))
+      (current-renewals (default-to { renewal-count: u0, last-renewal-block: u0, original-start-block: (get start-block policy) } (map-get? policy-renewals { policy-id: policy-id })))
+    )
+    (asserts! (is-eq (get farmer policy) tx-sender) ERR-UNAUTHORIZED)
+    (asserts! (get active policy) ERR-POLICY-NOT-RENEWABLE)
+    (asserts! (>= current-block renewal-start) ERR-TOO-EARLY-RENEWAL)
+    (asserts! (<= current-block policy-end) ERR-POLICY-EXPIRED)
+    (asserts! (>= (stx-get-balance tx-sender) renewal-premium) ERR-INSUFFICIENT-FUNDS)
+    
+    (try! (stx-transfer? renewal-premium tx-sender (as-contract tx-sender)))
+    
+    (map-set policies
+      { policy-id: policy-id }
+      (merge policy
+        {
+          end-block: new-end-block,
+          premium-paid: (+ (get premium-paid policy) renewal-premium)
+        }
+      )
+    )
+    
+    (map-set policy-renewals
+      { policy-id: policy-id }
+      {
+        renewal-count: (+ (get renewal-count current-renewals) u1),
+        last-renewal-block: current-block,
+        original-start-block: (get original-start-block current-renewals)
+      }
+    )
+    
+    (var-set total-pool-funds (+ (var-get total-pool-funds) renewal-premium))
+    (var-set total-renewals (+ (var-get total-renewals) u1))
+    
+    (ok new-end-block)
+  )
+)
+
 ;; Read-only Functions
 
 ;; Get policy details
@@ -254,6 +313,7 @@
     total-pool-funds: (var-get total-pool-funds),
     total-policies-issued: (var-get total-policies-issued),
     total-claims-paid: (var-get total-claims-paid),
+    total-renewals: (var-get total-renewals),
     next-policy-id: (var-get next-policy-id),
     next-claim-id: (var-get next-claim-id)
   }
@@ -280,6 +340,42 @@
 ;; Get pool balance
 (define-read-only (get-pool-balance)
   (var-get total-pool-funds)
+)
+
+(define-read-only (get-policy-renewals (policy-id uint))
+  (map-get? policy-renewals { policy-id: policy-id })
+)
+
+(define-read-only (can-renew-policy (policy-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy
+      (let
+        (
+          (current-block stacks-block-height)
+          (policy-end (get end-block policy))
+          (renewal-start (- policy-end RENEWAL-WINDOW))
+        )
+        (and
+          (get active policy)
+          (>= current-block renewal-start)
+          (<= current-block policy-end)
+        )
+      )
+    false
+  )
+)
+
+(define-read-only (get-renewal-premium (policy-id uint))
+  (match (map-get? policies { policy-id: policy-id })
+    policy
+      (let
+        (
+          (premium-rate u10)
+        )
+        (some (/ (* (get coverage-amount policy) premium-rate) u100))
+      )
+    none
+  )
 )
 
 ;; Private Functions
